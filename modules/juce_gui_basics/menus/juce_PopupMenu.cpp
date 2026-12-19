@@ -1590,6 +1590,20 @@ private:
         auto itemScreenBounds = window.activeSubMenu->getScreenBounds();
         auto subX = (float) itemScreenBounds.getX();
 
+        // PRECYNE PATCH (2026-12-19): a move heads into the submenu only if it goes towards it at 45 degrees or
+        // flatter: at least as far sideways towards the submenu as up or down. The triangle below reaches the
+        // submenu's full height, so next to a tall submenu nearly every move down or up (even straight, as its tip is
+        // moved 2 px away from the submenu) counted, and held the highlighted item until the mouse rested 350 ms.
+        // See Precyne's Tracker/Docs/JUCE Patches.md.
+        {
+            const auto moved            = newGlobalPos - lastMousePos;
+            const auto isSubMenuOnRight = itemScreenBounds.getX() > window.getX();
+            const auto movedTowards     = isSubMenuOnRight ? moved.x : -moved.x;
+
+            if (movedTowards <= 0 || std::abs (moved.y) > movedTowards)
+                return false;
+        }
+
         auto oldGlobalPos = lastMousePos;
 
         if (itemScreenBounds.getX() > window.getX())
