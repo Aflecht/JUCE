@@ -727,11 +727,18 @@ public:
             stopTimer();
             JUCE_ASIO_LOG ("restart request!");
 
+            // PRECYNE PATCH: the rate the driver runs at now, not the one JUCE opened it with, which would undo a
+            // change made in the driver's own control panel. (The buffer size follows the driver already.)
+            auto driverSampleRate = asioObject != nullptr ? getSampleRate() : 0.0;
+
+            if (driverSampleRate <= 0)
+                driverSampleRate = currentSampleRate;
+
             auto* oldCallback = currentCallback;
             close();
             needToReset = true;
             open (BigInteger (currentChansIn), BigInteger (currentChansOut),
-                  currentSampleRate, currentBlockSizeSamples);
+                  driverSampleRate, currentBlockSizeSamples);
 
             reloadChannelNames();
 
