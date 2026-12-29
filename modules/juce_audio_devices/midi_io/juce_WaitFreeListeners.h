@@ -37,8 +37,13 @@ namespace juce
 
 /*
     Similar to ListenerList, but more suitable for the (rare!) cases where
-    updates are triggered from a real-time thread. Triggering updates will
-    never block, but adding and removing listeners might.
+    updates are triggered from a real-time thread. Adding and removing
+    listeners might block.
+
+    PRECYNE PATCH: call() may run on several threads at once. The lists that all open MIDI
+    ports share on Windows (allInputs, allOutputs) are called from every port's own thread.
+    With the original "in use" bit, two ports delivering at the same moment could leave the bit
+    set for good, and closing the port then waited in remove() for ever.
 
     @tags{Audio}
 */
@@ -46,86 +51,75 @@ template <typename Listener>
 class WaitFreeListeners
 {
 public:
-    static_assert (alignof (Listener) != 1);
-
     WaitFreeListeners() = default;
 
     /** Registers a receiver, *not* wait-free */
     void add (Listener& r)
     {
-        auto copy = [&]
-        {
-            const std::scoped_lock lock { mainCopyMutex };
-            const auto entryAsInt = reinterpret_cast<uintptr_t> (&r);
-            // We're going to use the lowest bit of the pointer as a flag to indicate that the entry is in use,
-            // so this bit must not be set!
-            jassert ((entryAsInt & 1) == 0);
-            mainCopy.emplace (&r, std::make_shared<Entry> (entryAsInt));
+        const std::scoped_lock lock { mainCopyMutex };
+        mainCopy.emplace (&r, std::make_shared<Entry> (r));
 
-            std::vector<std::shared_ptr<Entry>> entries (mainCopy.size());
-            std::transform (mainCopy.begin(), mainCopy.end(), entries.begin(), [] (const auto& p) { return p.second; });
-            return entries;
-        }();
+        auto entries = std::make_shared<Entries>();
+        entries->reserve (mainCopy.size());
 
-        {
-            const SpinLock::ScopedLockType lock { blockingCopyMutex };
-            blockingCopy = std::move (copy);
-            listChanged = true;
-        }
+        for (const auto& item : mainCopy)
+            entries->push_back (item.second);
+
+        std::shared_ptr<const Entries> published { std::move (entries) };
+
+        // Only the pointer changes hands under the spin lock: the old list is released after it
+        const SpinLock::ScopedLockType publishedLock { publishedMutex };
+        std::swap (published, publishedEntries);
     }
 
-    /** Removes a listener, *not* wait-free. */
+    /** Removes a listener, *not* wait-free. The listener isn't being called any more when this returns,
+        so it must not be used from inside the listener's own callback.
+    */
     void remove (Listener& l)
     {
-        const auto entryToClear = std::invoke ([&]
+        const auto entry = std::invoke ([&]() -> std::shared_ptr<Entry>
         {
             const std::scoped_lock lock { mainCopyMutex };
             const auto iter = mainCopy.find (&l);
             return iter != mainCopy.end() ? iter->second : nullptr;
         });
 
-        if (entryToClear != nullptr)
-        {
-            auto& entry = *entryToClear;
+        if (entry == nullptr)
+            return;
 
-            // We expect the current entry not to have its lowest bit set, because the low bit
-            // indicates the entry is in use.
-            const auto expected = entry.load() & ~(uintptr_t) 1;
-            auto tmp = expected;
+        // No new callbacks start after this, so the wait always ends
+        entry->state.fetch_or (removedFlag);
 
-            // If the lowest bit is zero, clear the entire entry. If the entry is set to zero
-            // in the meantime, that means someone else has removed this entry, so we can exit
-            // in that case.
-            while (! entry.compare_exchange_weak (tmp, 0) && tmp != 0)
-                tmp = expected;
-        }
+        while ((entry->state.load() & ~removedFlag) != 0)
+            Thread::yield();
 
         const std::scoped_lock lock { mainCopyMutex };
-        mainCopy.erase (&l);
+
+        if (const auto iter = mainCopy.find (&l); iter != mainCopy.end() && iter->second == entry)
+            mainCopy.erase (iter);
     }
 
-    /** Notifies all registered receivers, wait-free, may be called concurrently with add/remove,
-        but may *not* be called concurrently with itself.
+    /** Notifies all registered receivers, may be called concurrently with add/remove and with itself.
+        Waits only while another thread copies or swaps the pointer to the list.
     */
     template <typename Callback>
     void call (Callback&& callback) const
     {
+        const auto entries = std::invoke ([&]
         {
-            const SpinLock::ScopedTryLockType lock { blockingCopyMutex };
+            const SpinLock::ScopedLockType lock { publishedMutex };
+            return publishedEntries;
+        });
 
-            if (lock.isLocked() && std::exchange (listChanged, false))
-                std::swap (callerCopy, blockingCopy);
-        }
+        if (entries == nullptr)
+            return;
 
-        for (auto& entry : callerCopy)
+        for (const auto& entry : *entries)
         {
-            const auto entryAsInt = entry->fetch_or (1);
-            auto* const entryAsPtr = reinterpret_cast<Listener*> (entryAsInt & ~(uintptr_t) 1);
+            if ((entry->state.fetch_add (1) & removedFlag) == 0)
+                callback (*entry->listener);
 
-            if (entryAsPtr != nullptr)
-                callback (*entryAsPtr);
-
-            *entry = entryAsInt;
+            entry->state.fetch_sub (1);
         }
     }
 
@@ -133,13 +127,22 @@ public:
     JUCE_DECLARE_NON_MOVEABLE (WaitFreeListeners)
 
 private:
-    using Entry = std::atomic<uintptr_t>;
+    static constexpr uint32_t removedFlag = 0x80000000;
+
+    struct Entry
+    {
+        explicit Entry (Listener& l) : listener (&l) {}
+
+        Listener* listener;
+        std::atomic<uint32_t> state { 0 };      // How many callbacks are running, and removedFlag
+    };
+
+    using Entries = std::vector<std::shared_ptr<Entry>>;
+
     std::map<Listener*, std::shared_ptr<Entry>> mainCopy;
-    mutable std::vector<std::shared_ptr<Entry>> blockingCopy, callerCopy;
+    std::shared_ptr<const Entries> publishedEntries;
 
     mutable std::mutex mainCopyMutex;
-    mutable SpinLock blockingCopyMutex;
-    mutable bool listChanged = false;
+    mutable SpinLock publishedMutex;
 };
-
 } // namespace juce

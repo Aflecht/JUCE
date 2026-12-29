@@ -2585,7 +2585,8 @@ struct WindowsMidiHelpers
 
             void removeConsumer (ump::Consumer& c)
             {
-                consumers.add (c);
+                // PRECYNE PATCH: was add(), so a closed input stayed in the list
+                consumers.remove (c);
             }
 
             void addDisconnectListener (ump::DisconnectionListener& l)
